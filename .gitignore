@@ -1,0 +1,13 @@
+.qianwen_profile/
+edge_qianwen_profile/
+screenshots/
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+*.db
+.env
+.vscode/
+.idea/
+*.log
+*.tmp
