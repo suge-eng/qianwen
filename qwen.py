@@ -263,17 +263,64 @@ def wait_for_answer(page, timeout_minutes=20):
     raise RuntimeError("等待回答完成超时")
 
 
-def extract_thinking(page):
-    answer = visible_answer(page)
-    if answer is None:
+def extract_answer(page):
+    log("提取回答内容 (HTML格式)")
+    try:
+        answer_content = page.evaluate(
+            """
+            (function() {
+                const cleanHtml = (el) => {
+                    const clone = el.cloneNode(true);
+                    clone.querySelectorAll('script, style, link, meta, noscript, iframe, button, form, input, textarea').forEach(n => n.remove());
+                    const all = clone.querySelectorAll('*');
+                    all.forEach(n => {
+                        for (let i = n.attributes.length - 1; i >= 0; i--) {
+                            const attr = n.attributes[i];
+                            if (attr.name === 'class' || attr.name === 'style' || attr.name === 'id' ||
+                                attr.name.indexOf('on') === 0 || attr.name.indexOf('data-') === 0 ||
+                                attr.name.indexOf('aria-') === 0 || attr.name === 'role' ||
+                                attr.name === 'tabindex' || attr.name === 'contenteditable') {
+                                n.removeAttribute(attr.name);
+                            }
+                        }
+                    });
+                    return clone.innerHTML.trim();
+                };
+
+                const answerCards = document.querySelectorAll('.answer-common-card');
+                for (let i = answerCards.length - 1; i >= 0; i--) {
+                    const card = answerCards[i];
+                    const style = getComputedStyle(card);
+                    if (style.display === 'none' || style.visibility === 'hidden') continue;
+
+                    const main = card.querySelector('.qk-markdown');
+                    if (main) {
+                        const h = cleanHtml(main);
+                        if (h && h.length > 50) return h;
+                    }
+                }
+
+                const markdowns = document.querySelectorAll('.qk-markdown');
+                for (let i = markdowns.length - 1; i >= 0; i--) {
+                    const d = markdowns[i];
+                    const text = (d.innerText || '').trim();
+                    if (text.length > 200) {
+                        const h = cleanHtml(d);
+                        if (h && h.length > 50) return h;
+                        return text;
+                    }
+                }
+                return '';
+            })()
+            """
+        )
+        log(f"提取到回答内容，共 {len(answer_content)} 字符")
+        return answer_content
+    except Exception as e:
+        log(f"提取回答内容失败: {e}")
         return ""
-    workflow = answer.locator('[data-card_name="deep_think"]').last
-    if workflow.count() == 0:
-        log("当前回答中没有找到 data-card_name=deep_think")
-        return ""
-    thinking = workflow.inner_text().strip()
-    log(f"提取到思考内容，共 {len(thinking)} 字")
-    return thinking
+
+
 def thinking_workflow(answer):
     response = answer.locator(
         "xpath=ancestor::*[@data-chat-answers-wrap][1]"
@@ -290,22 +337,231 @@ def thinking_workflow(answer):
 
 
 def extract_thinking(page):
-    answer = visible_answer(page)
-    if answer is None:
+    log("提取思考内容(HTML格式)")
+    try:
+        thinking_content = page.evaluate(
+            """
+            (function() {
+                const cleanHtml = (el) => {
+                    if (!el) return '';
+                    const clone = el.cloneNode(true);
+                    clone.querySelectorAll('script, style, link, meta, noscript, iframe, button, form, input, textarea, svg, [aria-hidden="true"]').forEach(n => n.remove());
+                    const all = clone.querySelectorAll('*');
+                    all.forEach(n => {
+                        for (let i = n.attributes.length - 1; i >= 0; i--) {
+                            const attr = n.attributes[i];
+                            if (attr.name === 'class' || attr.name === 'style' || attr.name === 'id' ||
+                                attr.name.indexOf('on') === 0 || attr.name.indexOf('data-') === 0 ||
+                                attr.name.indexOf('aria-') === 0 || attr.name === 'role' ||
+                                attr.name === 'tabindex' || attr.name === 'contenteditable') {
+                                n.removeAttribute(attr.name);
+                            }
+                        }
+                    });
+                    const html = clone.innerHTML.trim();
+                    const text = (clone.innerText || '').trim().replace(/\\s+/g, ' ');
+                    if (!html || html.replace(/<[^>]+>/g, '').replace(/\\s+/g, '').length < 8) {
+                        if (text && text.length > 10) {
+                            return '<div>' + text.replace(/\\n/g, '<br>') + '</div>';
+                        }
+                        return '';
+                    }
+                    return html;
+                };
+                const visible = el => {
+                    if (!el) return false;
+                    const style = getComputedStyle(el);
+                    if (style.display === 'none' || style.visibility === 'hidden') return false;
+                    const rect = el.getBoundingClientRect();
+                    return rect.width > 0 && rect.height > 0;
+                };
+                const normText = (s) => (s || '').replace(/\\s+/g, ' ').trim();
+                const sameContent = (a, b) => {
+                    const A = normText(a || '').slice(0, 300);
+                    const B = normText(b || '').slice(0, 300);
+                    if (!A || !B) return false;
+                    if (A === B) return true;
+                    if (A.length >= 50 && B.length >= 50 && (A.includes(B) || B.includes(A))) return true;
+                    return false;
+                };
+                const seenTexts = new Set();
+                const parts = [];
+                const pushUnique = (html, rawText) => {
+                    if (!html && !rawText) return;
+                    const keySource = rawText || (html ? html.replace(/<[^>]+>/g, ' ') : '');
+                    const key = normText(keySource);
+                    if (!key || key.length < 8) return;
+                    for (const existing of seenTexts) {
+                        if (sameContent(existing, key)) return;
+                    }
+                    seenTexts.add(key);
+                    parts.push(html || ('<div>' + key.replace(/\\n/g, '<br>') + '</div>'));
+                };
+                const answerWrap = document.querySelector('[data-chat-answers-wrap]');
+                const scope = answerWrap || document.body;
+                const answerCardEl = (() => {
+                    const cards = scope.querySelectorAll('.answer-common-card');
+                    for (let i = cards.length - 1; i >= 0; i--) {
+                        if (visible(cards[i])) return cards[i];
+                    }
+                    return null;
+                })();
+                const answerTop = answerCardEl ? answerCardEl.getBoundingClientRect().top : 999999;
+                const stepCards = [];
+                const messageCards = scope.querySelectorAll('[class*="message-card-" i]');
+                for (const c of messageCards) {
+                    const t = normText(c.innerText);
+                    if (t.length < 8) continue;
+                    if (!visible(c)) {
+                        const style = getComputedStyle(c);
+                        if (style.display === 'none' || style.visibility === 'hidden') continue;
+                        const rect = c.getBoundingClientRect();
+                        if (rect.width === 0 && rect.height === 0) continue;
+                    }
+                    const rect = c.getBoundingClientRect();
+                    if (answerCardEl && rect.top >= answerTop - 5) continue;
+                    stepCards.push(c);
+                }
+                const directBars = scope.querySelectorAll('[data-card_name="deep_think"], [data-card_name="bar_workflow"]');
+                for (const bar of directBars) {
+                    const rect = bar.getBoundingClientRect();
+                    if (answerCardEl && rect.top >= answerTop - 5) continue;
+                    let alreadyIn = false;
+                    for (const mc of stepCards) {
+                        if (mc.contains(bar)) { alreadyIn = true; break; }
+                    }
+                    if (!alreadyIn) stepCards.push(bar);
+                }
+                stepCards.sort((a, b) => a.getBoundingClientRect().top - b.getBoundingClientRect().top);
+                for (let idx = 0; idx < stepCards.length; idx++) {
+                    const card = stepCards[idx];
+                    let added = false;
+                    const stepTitleEl = card.querySelector('span.truncate, span.font-semibold, [class*="font-semibold" i], [class*="leading-6" i] > span');
+                    if (stepTitleEl) {
+                        const titleText = normText(stepTitleEl.innerText);
+                        if (titleText && titleText.length >= 4 && titleText.length < 80) {
+                            pushUnique('<h4>' + titleText + '</h4>', titleText);
+                            added = true;
+                        }
+                    }
+                    const mdSelector = [
+                        '.qk-markdown',
+                        '.markdown-pc-special-class',
+                        '[class*="markdown" i]',
+                        '[class*="think-content" i]',
+                        '[class*="think-content"]'
+                    ].join(',');
+                    const mds = card.querySelectorAll(mdSelector);
+                    for (const md of mds) {
+                        const h = cleanHtml(md);
+                        const t = (md.innerText || '').trim();
+                        if (h) {
+                            pushUnique(h, t);
+                            added = true;
+                        } else if (t && t.length > 10) {
+                            pushUnique(null, t);
+                            added = true;
+                        }
+                    }
+                    const searchMetaEl = card.querySelector('div[class*="flex" i] [class*="opacity-" i], div[class*="flex" i] > span');
+                    if (searchMetaEl) {
+                        const metaText = normText(searchMetaEl.innerText);
+                        if (metaText && /搜索|关键词|参考|资料/.test(metaText) && metaText.length < 80) {
+                            pushUnique('<h4>' + metaText + '</h4>', metaText);
+                            added = true;
+                        }
+                    }
+                    const quotedEls = card.querySelectorAll('span, div, a');
+                    const quotedItems = [];
+                    for (const q of quotedEls) {
+                        if (q.children.length > 1) continue;
+                        const raw = (q.innerText || '').trim();
+                        const t = normText(raw);
+                        if (t.length < 6 || t.length > 120) continue;
+                        const isQuoted =
+                            (raw.startsWith('"') && raw.endsWith('"')) ||
+                            (raw.startsWith('\u201c') && raw.endsWith('\u201d')) ||
+                            (raw.startsWith('\u300c') && raw.endsWith('\u300d'));
+                        if (isQuoted) {
+                            const clean = raw.replace(/^[""\u300c]|[""\u300d]$/g, '').trim();
+                            if (!quotedItems.includes(clean)) quotedItems.push(clean);
+                        }
+                    }
+                    const pillEls = card.querySelectorAll('a');
+                    const pills = [];
+                    for (const pill of pillEls) {
+                        if (pill.children.length > 2) continue;
+                        const t = normText(pill.innerText);
+                        if (t.length < 4 || t.length > 60) continue;
+                        if (pills.includes(t)) continue;
+                        if (/搜索|关键词|参考|资料|已完成|思考/.test(t) && t.length < 20) continue;
+                        pills.push(t);
+                    }
+                    const nonMdBlocks = card.querySelectorAll('div, p, li, section, article');
+                    const localSeen = new Set();
+                    const collected = [];
+                    for (const b of nonMdBlocks) {
+                        if (b.querySelector(mdSelector)) continue;
+                        const t = normText(b.innerText);
+                        if (t.length < 15 || t.length > 2000) continue;
+                        const short = t.slice(0, 200);
+                        if (localSeen.has(short)) continue;
+                        let skip = false;
+                        for (const k of seenTexts) {
+                            if (sameContent(k, short)) { skip = true; break; }
+                        }
+                        if (skip) continue;
+                        localSeen.add(short);
+                        collected.push(t);
+                    }
+                    for (const t of collected) {
+                        pushUnique(null, t);
+                        added = true;
+                    }
+                    let extraHtml = '';
+                    if (quotedItems.length || pills.length) {
+                        const combine = [];
+                        if (quotedItems.length) combine.push('<div><strong>搜索关键词：</strong><ul>' + quotedItems.map(u => '<li>' + u + '</li>').join('') + '</ul></div>');
+                        if (pills.length) combine.push('<div><strong>相关搜索：</strong><ul>' + pills.map(p => '<li>' + p + '</li>').join('') + '</ul></div>');
+                        extraHtml = combine.join('');
+                        if (extraHtml) {
+                            pushUnique(extraHtml, extraHtml);
+                            added = true;
+                        }
+                    }
+                    if (!added) {
+                        const fullH = cleanHtml(card);
+                        const fullT = (card.innerText || '').trim();
+                        if (fullH) pushUnique(fullH, fullT);
+                        else if (fullT && fullT.length >= 20) pushUnique(null, fullT);
+                    }
+                }
+                if (parts.length === 0) {
+                    const directSel = scope.querySelectorAll('[class*="think" i]');
+                    for (const el of directSel) {
+                        const t = (el.innerText || '').trim();
+                        if (t.length < 20 || t.length > 10000) continue;
+                        if (!visible(el)) continue;
+                        const h = cleanHtml(el);
+                        if (h) pushUnique(h, t);
+                        else pushUnique(null, t);
+                    }
+                }
+                if (parts.length === 0) {
+                    const scopeH = cleanHtml(scope);
+                    const scopeT = (scope.innerText || '').trim();
+                    if (scopeH && scopeH.length > 50) return scopeH;
+                    if (scopeT && scopeT.length > 50) return '<div>' + scopeT.replace(/\\n/g, '<br>') + '</div>';
+                }
+                return parts.join('<hr>');
+            })()
+            """
+        )
+        log(f"提取到思考内容，共 {len(thinking_content)} 字符，{thinking_content.count('<hr>') + 1} 段")
+        return thinking_content
+    except Exception as e:
+        log(f"提取思考内容失败: {e}")
         return ""
-    workflow = thinking_workflow(answer)
-    if workflow is None:
-        log("当前回答中没有找到思考区域")
-        return ""
-    texts = []
-    markdowns = workflow.locator(".qk-markdown")
-    for index in range(markdowns.count()):
-        text = markdowns.nth(index).inner_text().strip()
-        if text and text not in texts:
-            texts.append(text)
-    thinking = "\n\n".join(texts) or workflow.inner_text().strip()
-    log(f"提取到思考内容，共 {len(thinking)} 字")
-    return thinking
 
 def expand_thinking(page):
     """展开当前回答的思考区域，便于阅读和截图。"""
@@ -708,7 +964,8 @@ def process_question(page, task_id, agent_name, question, output_dir, result_id_
             enable_thinking(page)
             thinking_enabled = True
         send_question(page, question)
-        answer = wait_for_answer(page)
+        wait_for_answer(page)
+        answer = extract_answer(page)
         expand_thinking(page)
         thinking = extract_thinking(page)
         source_items = extract_sources(page, close=False)
@@ -859,7 +1116,7 @@ def main():
                             total=len(question_list)
                         )
 
-                        wait_time = random.randint(40, 90)
+                        wait_time = random.randint(5, 10)
                         log(f"等待{wait_time}秒后处理下一条...")
                         deadline = time.time() + wait_time
                         while time.time() < deadline:
